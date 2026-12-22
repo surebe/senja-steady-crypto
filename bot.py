@@ -61,7 +61,7 @@ def api(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]
     with open(cfg, "w") as fh:
         fh.write(f'header = "Authorization: Bearer {KEY}"\n')
     os.chmod(cfg, 0o600)
-    cmd = ["curl", "-s", "--max-time", "60", "-K", cfg, "-w", "\n%{http_code}",
+    cmd = ["curl", "-s", "--max-time", "300" if method == "POST" else "60", "-K", cfg, "-w", "\n%{http_code}",
            "-X", method, API + path, "-H", "Content-Type: application/json"]
     if payload is not None:
         cmd += ["-d", json.dumps(payload)]
@@ -203,8 +203,8 @@ def cycle(st: dict) -> None:
     # --- target weights: positive momentum, inverse vol, capped ---------
     raw = {}
     for sym, f in feats.items():
-        if f["score"] > -0.15 and f["r6"] > -0.01:
-            raw[sym] = ((f["score"] + 0.2) ** 0.7) / f["vol12"]
+        if f["score"] > -0.35 and f["r6"] > -0.012:
+            raw[sym] = ((f["score"] + 0.4) ** 0.7) / f["vol12"]
     # low-vol ballast (gold / TRX) if not falling: steadies both splits
     for sym in ("PAXG", "TRX"):
         if sym in feats and feats[sym]["r24"] > -0.01 and sym not in raw:
@@ -213,7 +213,8 @@ def cycle(st: dict) -> None:
     if raw and gross_cap > 0:
         total = sum(raw.values())
         for sym, w in raw.items():
-            targets[sym + "-USD"] = min(gross_cap * w / total, 0.18)
+            cap = 0.08 if sym in ("PAXG", "TRX") else 0.16
+            targets[sym + "-USD"] = min(gross_cap * w / total, cap)
         # renormalize after cap, never above gross_cap
         s = sum(targets.values())
         if s > gross_cap:
