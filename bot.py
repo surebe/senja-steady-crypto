@@ -44,6 +44,9 @@ STATE_FILE = os.environ.get("STATE_FILE", os.path.expanduser("~/.senja-bot-state
 POLL_SEC = int(os.environ.get("POLL_SEC", "600"))
 UNIVERSE = ["BTC", "ETH", "SOL", "XRP", "LTC", "LINK", "AVAX", "ADA",
             "DOGE", "TRX", "PAXG", "HYPE", "NEAR", "SUI"]
+PX_INC = {"BTC": 0.1, "ETH": 0.01, "SOL": 0.01, "XRP": 0.00001, "LTC": 0.01,
+          "LINK": 0.00001, "AVAX": 0.001, "ADA": 0.000001, "DOGE": 0.0000001,
+          "TRX": 0.000001, "PAXG": 0.01, "HYPE": 0.01, "NEAR": 0.0001, "SUI": 0.0001}
 RACE_END = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
 SPLIT2_START = datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc)
 
@@ -101,21 +104,31 @@ def save_state(st: dict) -> None:
 
 
 def place_order(st: dict, symbol: str, side: str, notional: float | None,
-                qty: float | None) -> bool:
+                qty: float | None, ref_px: float) -> bool:
+    """Marketable limit order (market orders hang on predicted.gg).
+
+    Buy limit = ref*1.003, sell limit = ref*0.997, rounded to the
+    instrument price increment; fills at the touch, ~0.1% taker fee.
+    """
     st["seq"] += 1
     cid = f"mf1.{COMMIT8}.{st['seq']}"
+    base = symbol[:-4]
+    inc = PX_INC.get(base, 0.01)
+    raw_lim = ref_px * (1.003 if side == "buy" else 0.997)
+    steps = math.ceil(raw_lim / inc) if side == "buy" else math.floor(raw_lim / inc)
+    limit_px = steps * inc
+    decimals = max(0, -int(math.floor(math.log10(inc)))) if inc < 1 else 0
+    if qty is None:
+        qty = notional / ref_px
     payload: dict = {"client_order_id": cid, "symbol": symbol,
-                     "asset_class": "crypto", "side": side, "type": "market",
+                     "asset_class": "crypto", "side": side, "type": "limit",
+                     "qty": f"{qty:.8f}", "limit_price": f"{limit_px:.{decimals}f}",
                      "time_in_force": "gtc"}
-    if notional is not None:
-        payload["notional"] = f"{notional:.2f}"
-    else:
-        payload["qty"] = f"{qty:.8f}"
     code, body = api("POST", "/v1/orders", payload)
     order = body.get("order", {}) if isinstance(body, dict) else {}
-    log(f"order {cid} {side} {symbol} notional={notional} qty={qty} -> "
+    log(f"order {cid} {side} {symbol} qty={qty:.6f} limit={limit_px} -> "
         f"HTTP {code} status={order.get('status')} filled={order.get('filled_qty')} "
-        f"avg_px={order.get('avg_fill_price')} fees={order.get('fees')}")
+        f"fees={order.get('fees')} {'' if code in (200,201,202) else body}")
     save_state(st)
     return code in (200, 201, 202)
 
@@ -190,12 +203,12 @@ def cycle(st: dict) -> None:
     # --- target weights: positive momentum, inverse vol, capped ---------
     raw = {}
     for sym, f in feats.items():
-        if f["score"] > 0.05 and f["r6"] > -0.01:
-            raw[sym] = (f["score"] ** 0.7) / f["vol12"]
+        if f["score"] > -0.15 and f["r6"] > -0.01:
+            raw[sym] = ((f["score"] + 0.2) ** 0.7) / f["vol12"]
     # low-vol ballast (gold / TRX) if not falling: steadies both splits
     for sym in ("PAXG", "TRX"):
         if sym in feats and feats[sym]["r24"] > -0.01 and sym not in raw:
-            raw[sym] = 0.35 / feats[sym]["vol12"] * 0.01
+            raw[sym] = 0.25 / feats[sym]["vol12"]
     targets: dict[str, float] = {}
     if raw and gross_cap > 0:
         total = sum(raw.values())
@@ -217,7 +230,7 @@ def cycle(st: dict) -> None:
         if abs(delta) < min_trade and not (tgt_val == 0 and cur_val > 300):
             continue
         if delta > 0:
-            place_order(st, symbol, "buy", notional=delta, qty=None)
+            place_order(st, symbol, "buy", notional=delta, qty=None, ref_px=feats[symbol[:-4]]["px"])
         else:
             px = feats.get(symbol[:-4], {}).get("px") or positions[symbol].get("mark")
             if not px:
@@ -225,7 +238,7 @@ def cycle(st: dict) -> None:
             qty = min(positions[symbol]["qty"], abs(delta) / px)
             if qty * px < 300:
                 continue
-            place_order(st, symbol, "sell", notional=None, qty=qty)
+            place_order(st, symbol, "sell", notional=None, qty=qty, ref_px=px)
     save_state(st)
 
 
